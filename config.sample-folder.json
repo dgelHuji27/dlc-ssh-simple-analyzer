@@ -1,0 +1,5 @@
+{
+  "project": "D:/DLC/my_project/config.yaml",
+  "folder": "D:/videos",
+  "output": ["csv", "plots", "overlay"]
+}
