@@ -1,0 +1,8 @@
+# Your personal settings and machine-specific paths
+config.json
+
+# Runtime output
+dlc_run_log.txt
+
+# Python
+__pycache__/
