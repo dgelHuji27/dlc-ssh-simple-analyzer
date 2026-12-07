@@ -26,6 +26,22 @@ run_dlc.bat --config config.sample-files.json
 
 The results themselves (`.h5` data, `.csv` files, plots, overlay videos) are written by DeepLabCut **next to the videos** in your video folder, not in this script folder.
 
+## Watching the progress
+
+All DeepLabCut output (progress bars, log lines) is written to `dlc_run_log.txt` as the analysis runs. To watch it live from an SSH cmd session:
+
+```
+powershell -NoProfile Get-Content dlc_run_log.txt -Wait -Tail 20
+```
+
+This streams the last lines of the log and shows new lines as they appear, like a live console. Press `Ctrl+C` to stop watching — only the viewer stops, the analysis keeps running in the background either way.
+
+For a one-off check of where the analysis is, simply:
+
+```
+type dlc_run_log.txt
+```
+
 ## Setup on a new machine
 
 `run_dlc.bat` has an `EDIT THESE` section at the top: make sure `CONDA_BAT` points to your conda installation and `ENV_NAME` is the name of the environment that has DeepLabCut installed.
