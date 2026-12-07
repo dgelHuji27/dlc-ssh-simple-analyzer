@@ -117,6 +117,8 @@ To map it permanently, so Windows reconnects it automatically at every logon, ad
 net use Z: \\server\share /user:USERNAME PASSWORD /persistent:yes
 ```
 
+`run_dlc.bat` also contains a commented-out `MAP A DRIVE` template at the top: remove the `REM ` prefix, fill in your share, password and user, and the drive is mapped automatically at the start of every run. Keep real credentials only in your local copy of the bat file — never commit them.
+
 ## License
 
 GPL-3.0 — see the `LICENSE` file.
