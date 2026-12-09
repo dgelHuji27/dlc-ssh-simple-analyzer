@@ -8,7 +8,12 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "config.json"
+STATE_PATH = SCRIPT_DIR / "launch_state.json"
 LOG_PATH = SCRIPT_DIR / "dlc_run_log.txt"
+
+# Name of the Windows scheduled task that runs the analysis.
+# Create it once - see "Set up the scheduled task (one time)" in the README.
+TASK_NAME = "DLC_Analysis"
 
 VIDEO_EXTS = {".avi", ".mp4", ".mov"}
 OUTPUT_OPTIONS = ("csv", "plots", "overlay")
@@ -134,24 +139,62 @@ def resolve_videos(args):
     return project, videos, outputs
 
 
-def launch_background():
-    """Start the analysis detached from this terminal, logging to LOG_PATH.
+def write_launch_state(project, videos, outputs):
+    """Save exactly what was validated, so the background phase runs that.
 
-    Detaching means the run keeps going even if the SSH session is closed.
+    The background phase may start in a completely separate logon session
+    (the scheduled task), so it cannot rely on this session's command line
+    or drive mappings - only on this file.
     """
-    cmd = [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:] + ["--run"]
-    creationflags = 0
-    if os.name == "nt":
-        creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    with open(LOG_PATH, "w", encoding="utf-8") as log:
-        subprocess.Popen(
-            cmd,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            creationflags=creationflags,
-            cwd=str(SCRIPT_DIR),
+    state = {"project": project, "videos": videos, "outputs": outputs}
+    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def read_launch_state():
+    if not STATE_PATH.exists():
+        die("No launch state found. Start the analysis normally (run_dlc.bat or python run_dlc.py).")
+    try:
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        die(f"Could not read launch state: {e}")
+    return state["project"], state["videos"], state["outputs"]
+
+
+def trigger_scheduled_task():
+    """Ask the Windows Task Scheduler service to start the analysis.
+
+    The service runs the task in its own logon session, which the SSH
+    server cannot touch - so the analysis survives an SSH disconnect.
+    """
+    query = subprocess.run(
+        ["schtasks", "/query", "/tn", TASK_NAME], capture_output=True
+    )
+    if query.returncode != 0:
+        die(
+            f'The scheduled task "{TASK_NAME}" does not exist yet on this machine.\n'
+            "It is created once - see \"Set up the scheduled task (one time)\" "
+            "in the README for the exact command."
         )
+    trigger = subprocess.run(["schtasks", "/run", "/tn", TASK_NAME])
+    if trigger.returncode != 0:
+        die(f'Could not start the scheduled task "{TASK_NAME}".')
+
+
+def launch_background():
+    """Hand the analysis to a process that is not tied to this SSH session."""
+    if os.name == "nt":
+        trigger_scheduled_task()
+    else:
+        # Non-Windows fallback (development/testing): a detached process.
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--run"]
+        with open(LOG_PATH, "w", encoding="utf-8") as log:
+            subprocess.Popen(
+                cmd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                cwd=str(SCRIPT_DIR),
+            )
 
 
 def run_analysis(project, videos, outputs):
@@ -165,9 +208,9 @@ def run_analysis(project, videos, outputs):
         deeplabcut.create_labeled_video(project, videos)
 
 
-def run_in_background(args):
-    """Background phase: launched detached by a foreground run. Output goes to the log."""
-    project, videos, outputs = resolve_videos(args)
+def run_in_background():
+    """Background phase: runs the analysis saved in the launch state."""
+    project, videos, outputs = read_launch_state()
 
     print(f"Started: {datetime.now():%Y-%m-%d %H:%M:%S}")
     print(f"Using project: {project}")
@@ -185,13 +228,13 @@ def run_in_background(args):
 def main():
     args = parse_args()
 
-    # Make an explicitly passed config path absolute, so the detached
-    # background run finds it regardless of its working directory.
+    # Make an explicitly passed config path absolute, so the background
+    # run finds it regardless of its working directory.
     if args.config:
         args.config = str(Path(args.config).resolve())
 
     if args.run:
-        run_in_background(args)
+        run_in_background()
         return
 
     # Foreground phase: validate everything, then hand off to a detached run.
@@ -203,10 +246,13 @@ def main():
     for v in videos:
         print(f"  {v}")
 
+    write_launch_state(project, videos, outputs)
     launch_background()
+
     print()
     print("Analysis is now running in the background and survives an SSH disconnect.")
     print(f"Progress and results are written to: {LOG_PATH}")
+    print("To stop the analysis, run stop_dlc.bat")
 
 
 if __name__ == "__main__":

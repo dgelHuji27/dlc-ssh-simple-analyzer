@@ -3,6 +3,7 @@ config.json
 
 # Runtime output
 dlc_run_log.txt
+launch_state.json
 
 # Python
 __pycache__/
