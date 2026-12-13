@@ -1,19 +1,12 @@
 import argparse
 import json
-import os
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "config.json"
-STATE_PATH = SCRIPT_DIR / "launch_state.json"
 LOG_PATH = SCRIPT_DIR / "dlc_run_log.txt"
-
-# Name of the Windows scheduled task that runs the analysis.
-# Create it once - see "Set up the scheduled task (one time)" in the README.
-TASK_NAME = "DLC_Analysis"
 
 VIDEO_EXTS = {".avi", ".mp4", ".mov"}
 OUTPUT_OPTIONS = ("csv", "plots", "overlay")
@@ -34,8 +27,31 @@ def parse_args():
     parser.add_argument("--csv", action="store_true", help="Also save results as .csv")
     parser.add_argument("--plots", action="store_true", help="Also save trajectory graphs")
     parser.add_argument("--overlay", action="store_true", help="Also save videos with overlaid points")
-    parser.add_argument("--run", action="store_true", help=argparse.SUPPRESS)  # internal flag
     return parser.parse_args()
+
+
+class Tee:
+    """Writes everything to the terminal AND to the log file."""
+
+    def __init__(self, stream, log):
+        self.stream = stream
+        self.log = log
+
+    def write(self, data):
+        self.stream.write(data)
+        self.log.write(data)
+        self.log.flush()  # keep the backup log current even if the session dies
+
+    def flush(self):
+        self.stream.flush()
+        self.log.flush()
+
+    def isatty(self):
+        # tqdm checks this to render its live progress bar in the terminal
+        return self.stream.isatty()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
 
 
 def find_videos(folder):
@@ -139,64 +155,6 @@ def resolve_videos(args):
     return project, videos, outputs
 
 
-def write_launch_state(project, videos, outputs):
-    """Save exactly what was validated, so the background phase runs that.
-
-    The background phase may start in a completely separate logon session
-    (the scheduled task), so it cannot rely on this session's command line
-    or drive mappings - only on this file.
-    """
-    state = {"project": project, "videos": videos, "outputs": outputs}
-    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-
-def read_launch_state():
-    if not STATE_PATH.exists():
-        die("No launch state found. Start the analysis normally (run_dlc.bat or python run_dlc.py).")
-    try:
-        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        die(f"Could not read launch state: {e}")
-    return state["project"], state["videos"], state["outputs"]
-
-
-def trigger_scheduled_task():
-    """Ask the Windows Task Scheduler service to start the analysis.
-
-    The service runs the task in its own logon session, which the SSH
-    server cannot touch - so the analysis survives an SSH disconnect.
-    """
-    query = subprocess.run(
-        ["schtasks", "/query", "/tn", TASK_NAME], capture_output=True
-    )
-    if query.returncode != 0:
-        die(
-            f'The scheduled task "{TASK_NAME}" does not exist yet on this machine.\n'
-            "It is created once - see \"Set up the scheduled task (one time)\" "
-            "in the README for the exact command."
-        )
-    trigger = subprocess.run(["schtasks", "/run", "/tn", TASK_NAME])
-    if trigger.returncode != 0:
-        die(f'Could not start the scheduled task "{TASK_NAME}".')
-
-
-def launch_background():
-    """Hand the analysis to a process that is not tied to this SSH session."""
-    if os.name == "nt":
-        trigger_scheduled_task()
-    else:
-        # Non-Windows fallback (development/testing): a detached process.
-        cmd = [sys.executable, str(Path(__file__).resolve()), "--run"]
-        with open(LOG_PATH, "w", encoding="utf-8") as log:
-            subprocess.Popen(
-                cmd,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                cwd=str(SCRIPT_DIR),
-            )
-
-
 def run_analysis(project, videos, outputs):
     import deeplabcut  # imported here so the validation phase stays fast
 
@@ -208,51 +166,44 @@ def run_analysis(project, videos, outputs):
         deeplabcut.create_labeled_video(project, videos)
 
 
-def run_in_background():
-    """Background phase: runs the analysis saved in the launch state."""
-    project, videos, outputs = read_launch_state()
-
-    print(f"Started: {datetime.now():%Y-%m-%d %H:%M:%S}")
-    print(f"Using project: {project}")
-    print(f"Output options: {', '.join(outputs) if outputs else 'none (h5 only)'}")
-    print(f"Videos to process ({len(videos)}):")
-    for v in videos:
-        print(f"  {v}")
-    print()
-
-    run_analysis(project, videos, outputs)
-    print()
-    print(f"Finished: {datetime.now():%Y-%m-%d %H:%M:%S}")
-
-
 def main():
     args = parse_args()
 
-    # Make an explicitly passed config path absolute, so the background
-    # run finds it regardless of its working directory.
+    # Make an explicitly passed config path absolute, so it is found
+    # regardless of the working directory.
     if args.config:
         args.config = str(Path(args.config).resolve())
 
-    if args.run:
-        run_in_background()
-        return
-
-    # Foreground phase: validate everything, then hand off to a detached run.
     project, videos, outputs = resolve_videos(args)
 
-    print(f"Using project: {project}")
-    print(f"Output options: {', '.join(outputs) if outputs else 'none (h5 only)'}")
-    print(f"Videos to process ({len(videos)}):")
-    for v in videos:
-        print(f"  {v}")
+    stdout, stderr = sys.stdout, sys.stderr
+    with open(LOG_PATH, "w", encoding="utf-8") as log:
+        sys.stdout = Tee(stdout, log)
+        sys.stderr = Tee(stderr, log)
+        try:
+            print(f"Started: {datetime.now():%Y-%m-%d %H:%M:%S}")
+            print(f"Using project: {project}")
+            print(f"Output options: {', '.join(outputs) if outputs else 'none (h5 only)'}")
+            print(f"Videos to process ({len(videos)}):")
+            for v in videos:
+                print(f"  {v}")
+            print(f"A backup copy of all output is written to: {LOG_PATH}")
+            print()
 
-    write_launch_state(project, videos, outputs)
-    launch_background()
+            run_analysis(project, videos, outputs)
 
-    print()
-    print("Analysis is now running in the background and survives an SSH disconnect.")
-    print(f"Progress and results are written to: {LOG_PATH}")
-    print("To stop the analysis, run stop_dlc.bat")
+            print()
+            print(f"Finished: {datetime.now():%Y-%m-%d %H:%M:%S}")
+        except KeyboardInterrupt:
+            print()
+            print(f"Stopped by user: {datetime.now():%Y-%m-%d %H:%M:%S}")
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
+        finally:
+            sys.stdout = stdout
+            sys.stderr = stderr
 
 
 if __name__ == "__main__":
